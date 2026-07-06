@@ -1,0 +1,20 @@
+﻿BB sync Freeware License
+
+Copyright (c) BB
+
+Permission is granted to use this software free of charge for personal or business use.
+
+You may:
+- use the software without payment
+- install and run the software on your devices
+- share the original unmodified installer
+
+You may not:
+- resell the software as your own product
+- remove branding, copyright notices, or license text
+- redistribute modified versions without written permission
+
+This software is provided "as is", without warranty of any kind.
+The author shall not be liable for any claim, damages, or other liability arising from the use of the software.
+
+By installing or using BB sync, you agree to this license.

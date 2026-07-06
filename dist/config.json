@@ -1,0 +1,11 @@
+﻿{
+    "sourcePath":  "\\\\192.168.202.30\\newsticker_tgcom24\\primopiano.xml",
+    "minimizeToTray":  true,
+    "destinationFolder":  "C:\\Users\\benny.bolognino\\Desktop",
+    "ftpUsername":  "",
+    "intervalMinutes":  5,
+    "sourceType":  "File locale / rete",
+    "folderPattern":  "*.xml",
+    "ftpPassword":  "",
+    "destinationFileName":  "primopiano.xml"
+}

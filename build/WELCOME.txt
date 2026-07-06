@@ -1,0 +1,12 @@
+﻿Benvenuto in BB sync 1.0
+
+BB sync ti permette di monitorare file da FTP, file locali e cartelle,
+copiandoli automaticamente solo quando cambiano davvero.
+
+Questa installazione include:
+- applicazione desktop BB sync
+- branding ufficiale
+- configurazione locale utente
+- licenza freeware
+
+Grazie per aver scelto BB sync.

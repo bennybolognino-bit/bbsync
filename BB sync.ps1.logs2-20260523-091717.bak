@@ -1,0 +1,1413 @@
+﻿function Get-AppTrayIcon {
+    try {
+        $exePath = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if ($exePath -and (Test-Path $exePath) -and $exePath.ToLower().EndsWith(".exe")) {
+            return [System.Drawing.Icon]::ExtractAssociatedIcon($exePath)
+        }
+    }
+    catch {}
+
+    try {
+        if (Test-Path $script:logoIcoPath) {
+            return [System.Drawing.Icon]::new($script:logoIcoPath)
+        }
+    }
+    catch {}
+
+    return [System.Drawing.SystemIcons]::Application
+}
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+$script:appBase = if ($PSCommandPath) {
+    Split-Path -Parent $PSCommandPath
+} elseif ($MyInvocation.MyCommand.Path) {
+    Split-Path -Parent $MyInvocation.MyCommand.Path
+} else {
+    [System.AppDomain]::CurrentDomain.BaseDirectory.TrimEnd("\")
+}
+
+$script:dataDir = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "BB sync"
+New-Item -ItemType Directory -Force -Path $script:dataDir | Out-Null
+
+$script:brandingDir = Join-Path $script:appBase "branding"
+$script:logoPngPath = Join-Path $script:brandingDir "bb-sync-icon-256.png"
+$script:logoIcoPath = Join-Path $script:brandingDir "bb-sync.ico"
+
+$script:configPath = Join-Path $script:dataDir "config.json"
+$script:statePath = Join-Path $script:dataDir "state.json"
+$script:logDir = Join-Path $script:dataDir "logs"
+New-Item -ItemType Directory -Force -Path $script:logDir | Out-Null
+$script:logPath = Join-Path $script:logDir ("bb-sync-{0}.log" -f (Get-Date -Format "yyyy-MM-dd"))
+$script:errorLogPath = Join-Path $script:dataDir "runtime-errors.log"
+
+$script:timer = [System.Windows.Forms.Timer]::new()
+$script:timer.Interval = 300000
+$script:notifyIcon = $null
+$script:trayIconResource = $null
+$script:isMonitoring = $false
+$script:isRealExit = $false
+
+$theme = @{
+    AppBg = [System.Drawing.ColorTranslator]::FromHtml("#ECE6DC")
+    Header = [System.Drawing.ColorTranslator]::FromHtml("#0F766E")
+    Card = [System.Drawing.ColorTranslator]::FromHtml("#FFFFFF")
+    CardAlt = [System.Drawing.ColorTranslator]::FromHtml("#F7F1E8")
+    Border = [System.Drawing.ColorTranslator]::FromHtml("#D0C4B4")
+    Accent = [System.Drawing.ColorTranslator]::FromHtml("#0F766E")
+    Accent2 = [System.Drawing.ColorTranslator]::FromHtml("#15803D")
+    Accent3 = [System.Drawing.ColorTranslator]::FromHtml("#C97A2B")
+    Text = [System.Drawing.ColorTranslator]::FromHtml("#17202A")
+    Muted = [System.Drawing.ColorTranslator]::FromHtml("#58626C")
+    InputBg = [System.Drawing.ColorTranslator]::FromHtml("#FFFFFF")
+    InputBorder = [System.Drawing.ColorTranslator]::FromHtml("#C8B9A7")
+    White = [System.Drawing.Color]::White
+    Error = [System.Drawing.ColorTranslator]::FromHtml("#B91C1C")
+    Ready = [System.Drawing.ColorTranslator]::FromHtml("#8B6B3F")
+}
+
+$fontTitle = [System.Drawing.Font]::new("Segoe UI Semibold", 24, [System.Drawing.FontStyle]::Bold)
+$fontSubtitle = [System.Drawing.Font]::new("Segoe UI", 10)
+$fontLabel = [System.Drawing.Font]::new("Segoe UI Semibold", 10)
+$fontText = [System.Drawing.Font]::new("Segoe UI", 10)
+$fontSmall = [System.Drawing.Font]::new("Segoe UI", 9)
+$fontBadge = [System.Drawing.Font]::new("Segoe UI Semibold", 10, [System.Drawing.FontStyle]::Bold)
+$fontMetric = [System.Drawing.Font]::new("Segoe UI Semibold", 14, [System.Drawing.FontStyle]::Bold)
+$fontMono = [System.Drawing.Font]::new("Consolas", 9)
+
+trap {
+    try {
+        $msg = "[{0}] {1}`r`n{2}`r`n" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $_.Exception.Message, $_.ScriptStackTrace
+        Add-Content -Path $script:errorLogPath -Value $msg -ErrorAction SilentlyContinue
+    } catch {}
+    throw
+}
+
+function Get-CurrentLogPath {
+    if (-not (Test-Path $script:logDir)) {
+        New-Item -ItemType Directory -Force -Path $script:logDir | Out-Null
+    }
+
+    return Join-Path $script:logDir ("bb-sync-{0}.log" -f (Get-Date -Format "yyyy-MM-dd"))
+}
+
+function Refresh-LogDisplay {
+    if (-not $script:txtLog) { return }
+
+    $currentLogPath = Get-CurrentLogPath
+    if (Test-Path $currentLogPath) {
+        $script:txtLog.Text = Get-Content -Path $currentLogPath -Raw
+    }
+    else {
+        $script:txtLog.Clear()
+    }
+
+    $script:txtLog.SelectionStart = $script:txtLog.TextLength
+    $script:txtLog.ScrollToCaret()
+}
+
+function Reset-ActivityLog {
+    param([switch]$Silent)
+
+    $currentLogPath = Get-CurrentLogPath
+    Set-Content -Path $currentLogPath -Value "" -Encoding UTF8
+
+    if ($script:txtLog) {
+        $script:txtLog.Clear()
+    }
+
+    if (-not $Silent) {
+        Write-Log "Log attivita resettato."
+    }
+}
+
+function Save-ActivityLog {
+    $currentLogPath = Get-CurrentLogPath
+
+    if (-not (Test-Path $currentLogPath)) {
+        [System.Windows.Forms.MessageBox]::Show("Nessun log da salvare.", "BB sync")
+        return
+    }
+
+    $dialog = [System.Windows.Forms.SaveFileDialog]::new()
+    $dialog.Filter = "File di log (*.log)|*.log|Tutti i file (*.*)|*.*"
+    $dialog.FileName = [System.IO.Path]::GetFileName($currentLogPath)
+
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        Copy-Item -Path $currentLogPath -Destination $dialog.FileName -Force
+        Reset-ActivityLog -Silent
+        Write-Log ("Log salvato in: " + $dialog.FileName)
+        [System.Windows.Forms.MessageBox]::Show("Log salvato e resettato.", "BB sync")
+    }
+}
+
+function Write-Log {
+    param([string]$Message)
+
+    try {
+        $currentLogPath = Get-CurrentLogPath
+        $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
+        Add-Content -Path $currentLogPath -Value $line -ErrorAction SilentlyContinue
+
+        if ($script:txtLog) {
+            $script:txtLog.AppendText($line + [Environment]::NewLine)
+            $script:txtLog.SelectionStart = $script:txtLog.TextLength
+            $script:txtLog.ScrollToCaret()
+        }
+    } catch {}
+}
+
+function Get-State {
+    if (-not (Test-Path $script:statePath)) { return $null }
+    try {
+        return Get-Content -Path $script:statePath -Raw | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+}
+
+function Save-State {
+    param(
+        [string]$SourceKey,
+        [datetime]$LastModifiedUtc
+    )
+
+    @{
+        sourceKey = $SourceKey
+        lastModifiedUtc = $LastModifiedUtc.ToString("o")
+        lastSyncLocal = (Get-Date).ToString("o")
+    } | ConvertTo-Json | Set-Content -Path $script:statePath -Encoding UTF8
+}
+
+function Save-Config {
+    $config = @{
+        sourceType = [string]$script:cmbSourceType.SelectedItem
+        sourcePath = $script:txtSourcePath.Text.Trim()
+        ftpUsername = $script:txtUsername.Text.Trim()
+        ftpPassword = $script:txtPassword.Text
+        folderPattern = $script:txtFolderPattern.Text.Trim()
+        destinationFolder = $script:txtDestinationFolder.Text.Trim()
+        destinationFileName = $script:txtDestinationFileName.Text.Trim()
+        intervalMinutes = [int]$script:numInterval.Value
+        minimizeToTray = $script:chkTray.Checked
+    }
+
+    $config | ConvertTo-Json -Depth 5 | Set-Content -Path $script:configPath -Encoding UTF8
+}
+
+function Load-Config {
+    if (-not (Test-Path $script:configPath)) { return }
+
+    try {
+        $config = Get-Content -Path $script:configPath -Raw | ConvertFrom-Json
+
+        if ($config.sourceType) { $script:cmbSourceType.SelectedItem = [string]$config.sourceType }
+        $script:txtSourcePath.Text = [string]$config.sourcePath
+        $script:txtUsername.Text = [string]$config.ftpUsername
+        $script:txtPassword.Text = [string]$config.ftpPassword
+        $script:txtFolderPattern.Text = [string]$config.folderPattern
+        $script:txtDestinationFolder.Text = [string]$config.destinationFolder
+        $script:txtDestinationFileName.Text = [string]$config.destinationFileName
+        if ($null -ne $config.minimizeToTray) { $script:chkTray.Checked = [bool]$config.minimizeToTray }
+
+        if ($config.intervalMinutes) {
+            $value = [decimal]$config.intervalMinutes
+            if ($value -lt $script:numInterval.Minimum) { $value = $script:numInterval.Minimum }
+            if ($value -gt $script:numInterval.Maximum) { $value = $script:numInterval.Maximum }
+            $script:numInterval.Value = $value
+        }
+    } catch {
+        Write-Log "Config non leggibile."
+    }
+}
+
+function Refresh-LastUpdateDisplay {
+    $state = Get-State
+    if ($state -and $state.lastSyncLocal) {
+        try {
+            $dt = [datetime]::Parse($state.lastSyncLocal)
+            $script:lblLastUpdate.Text = $dt.ToString("dd/MM/yyyy HH:mm:ss")
+            return
+        } catch {}
+    }
+    $script:lblLastUpdate.Text = "Mai"
+}
+
+function Refresh-Overview {
+    $mode = [string]$script:cmbSourceType.SelectedItem
+    $src = $script:txtSourcePath.Text.Trim()
+    $dst = $script:txtDestinationFolder.Text.Trim()
+    $int = "{0} min" -f [int]$script:numInterval.Value
+
+    if ([string]::IsNullOrWhiteSpace($mode)) { $mode = "Non impostata" }
+    if ([string]::IsNullOrWhiteSpace($src)) { $src = "Non impostata" }
+    if ([string]::IsNullOrWhiteSpace($dst)) { $dst = "Non impostata" }
+
+    $script:valMode.Text = $mode
+    $script:valSource.Text = $src
+    $script:valDestination.Text = $dst
+    $script:valInterval.Text = $int
+}
+
+function Set-AirBadge {
+    param([string]$State)
+
+    switch ($State) {
+        "active" {
+            $script:lblAirBadge.Text = "ON AIR"
+            $script:lblAirBadge.BackColor = $theme.Accent2
+            $script:lblAirBadge.ForeColor = $theme.White
+        }
+        "checking" {
+            $script:lblAirBadge.Text = "CHECKING"
+            $script:lblAirBadge.BackColor = $theme.Accent3
+            $script:lblAirBadge.ForeColor = $theme.White
+        }
+        "error" {
+            $script:lblAirBadge.Text = "ERROR"
+            $script:lblAirBadge.BackColor = $theme.Error
+            $script:lblAirBadge.ForeColor = $theme.White
+        }
+        default {
+            $script:lblAirBadge.Text = "READY"
+            $script:lblAirBadge.BackColor = $theme.Ready
+            $script:lblAirBadge.ForeColor = $theme.White
+        }
+    }
+}
+
+function Set-Status {
+    param(
+        [string]$Text,
+        [System.Drawing.Color]$Color
+    )
+
+    $script:lblStatus.Text = $Text
+    $script:lblStatus.BackColor = $Color
+    $script:lblStatus.ForeColor = $theme.White
+}
+
+function Show-TrayTip {
+    param(
+        [string]$Title,
+        [string]$Text
+    )
+
+    if ($script:notifyIcon) {
+        $script:notifyIcon.BalloonTipTitle = $Title
+        $script:notifyIcon.BalloonTipText = $Text
+        $script:notifyIcon.ShowBalloonTip(1500)
+    }
+}
+
+function Restore-Window {
+    $script:mainForm.ShowInTaskbar = $true
+    $script:mainForm.Show()
+    $script:mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Normal
+    $script:mainForm.Activate()
+}
+
+function Ensure-TrayIcon {
+    if (-not $script:notifyIcon) {
+        $script:notifyIcon = New-Object System.Windows.Forms.NotifyIcon
+        $script:notifyIcon.Text = "BB sync"
+        $script:trayIconResource = Get-AppTrayIcon
+        $script:notifyIcon.Icon = $script:trayIconResource
+
+        $menu = New-Object System.Windows.Forms.ContextMenuStrip
+        [void]$menu.Items.Add("Apri BB sync")
+        [void]$menu.Items.Add("Controlla ora")
+        [void]$menu.Items.Add("Esci")
+
+        $miOpen = $menu.Items[0]
+        $miRun = $menu.Items[1]
+        $miExit = $menu.Items[2]
+
+        $miOpen.Add_Click({ Restore-Window })
+        $miRun.Add_Click({ Invoke-Sync -SilentNoUpdate:$false })
+        $miExit.Add_Click({
+            $script:isRealExit = $true
+            $script:notifyIcon.Visible = $false
+            $script:mainForm.Close()
+        })
+
+        $script:notifyIcon.ContextMenuStrip = $menu
+        $script:notifyIcon.Add_DoubleClick({ Restore-Window })
+        $script:notifyIcon.Add_MouseClick({
+            param($sender, $e)
+            if ($e.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
+                Restore-Window
+            }
+        })
+    }
+
+    $script:notifyIcon.Visible = $false
+    Start-Sleep -Milliseconds 100
+    $script:notifyIcon.Visible = $true
+}
+
+function Minimize-ToTray {
+    Ensure-TrayIcon
+    $script:notifyIcon.Visible = $true
+    $script:mainForm.ShowInTaskbar = $false
+    $script:mainForm.Hide()
+    Show-TrayTip -Title "BB sync" -Text "App minimizzata nel tray."
+}
+
+function New-FtpRequest {
+    param(
+        [string]$Url,
+        [string]$Method,
+        [string]$Username,
+        [string]$Password
+    )
+
+    $request = [System.Net.FtpWebRequest]::Create($Url)
+    $request.Method = $Method
+    $request.Credentials = [System.Net.NetworkCredential]::new($Username, $Password)
+    $request.UseBinary = $true
+    $request.UsePassive = $true
+    $request.KeepAlive = $false
+    return $request
+}
+
+function Update-SourceUi {
+    $sourceType = [string]$script:cmbSourceType.SelectedItem
+    $isFtp = $sourceType -eq "FTP"
+    $isFolder = $sourceType -eq "Cartella"
+
+    if ($isFtp) {
+        $script:lblSource.Text = "URL sorgente"
+        $script:lblSourceHint.Text = "ftp://server/cartella/file.xml"
+    } elseif ($isFolder) {
+        $script:lblSource.Text = "Percorso sorgente"
+        $script:lblSourceHint.Text = "Viene preso il file piu recente che corrisponde al filtro."
+    } else {
+        $script:lblSource.Text = "Percorso sorgente"
+        $script:lblSourceHint.Text = "C:\Dati\file.xml oppure \\server\share\file.xml"
+    }
+
+    $script:rowAuth.Visible = $isFtp
+    $script:rowFolder.Visible = $isFolder
+    Refresh-Overview
+}
+
+function Require-Fields {
+    $missing = @()
+
+    if (-not $script:cmbSourceType.SelectedItem) { $missing += "Tipo sorgente" }
+    if ([string]::IsNullOrWhiteSpace($script:txtSourcePath.Text)) { $missing += "Sorgente" }
+    if ([string]::IsNullOrWhiteSpace($script:txtDestinationFolder.Text)) { $missing += "Destinazione" }
+    if ([string]$script:cmbSourceType.SelectedItem -eq "FTP" -and [string]::IsNullOrWhiteSpace($script:txtUsername.Text)) { $missing += "Username FTP" }
+
+    if ($missing.Count -gt 0) {
+        Set-AirBadge -State "error"
+        Set-Status -Text "Campi mancanti" -Color $theme.Error
+        Write-Log ("Compilare: " + ($missing -join ", "))
+        return $false
+    }
+
+    return $true
+}
+
+function Resolve-Source {
+    $sourceType = [string]$script:cmbSourceType.SelectedItem
+    $sourcePath = $script:txtSourcePath.Text.Trim()
+
+    switch ($sourceType) {
+        "FTP" {
+            $request = New-FtpRequest -Url $sourcePath -Method ([System.Net.WebRequestMethods+Ftp]::GetDateTimestamp) -Username $script:txtUsername.Text.Trim() -Password $script:txtPassword.Text
+            $response = $request.GetResponse()
+            $lastModified = $response.LastModified.ToUniversalTime()
+            $response.Close()
+
+            $name = "downloaded.file"
+            try {
+                $uri = [Uri]$sourcePath
+                $name = [System.IO.Path]::GetFileName($uri.AbsolutePath)
+            } catch {}
+
+            return @{
+                Type = "FTP"
+                SourceKey = $sourcePath
+                LastModifiedUtc = $lastModified
+                DisplayName = $name
+            }
+        }
+
+        "File locale / rete" {
+            if (-not (Test-Path -LiteralPath $sourcePath)) { throw "File sorgente non trovato." }
+
+            $item = Get-Item -LiteralPath $sourcePath
+            if ($item.PSIsContainer) { throw "Hai scelto una cartella. Usa il tipo Cartella." }
+
+            return @{
+                Type = "File"
+                SourceKey = $item.FullName
+                LastModifiedUtc = $item.LastWriteTimeUtc
+                DisplayName = $item.Name
+                FullPath = $item.FullName
+            }
+        }
+
+        "Cartella" {
+            if (-not (Test-Path -LiteralPath $sourcePath)) { throw "Cartella sorgente non trovata." }
+
+            $item = Get-Item -LiteralPath $sourcePath
+            if (-not $item.PSIsContainer) { throw "Per questo tipo devi scegliere una cartella." }
+
+            $pattern = $script:txtFolderPattern.Text.Trim()
+            if ([string]::IsNullOrWhiteSpace($pattern)) { $pattern = "*.xml" }
+
+            $latest = Get-ChildItem -LiteralPath $item.FullName -File -Filter $pattern | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+            if (-not $latest) { throw "Nessun file trovato nella cartella con il filtro indicato." }
+
+            return @{
+                Type = "Folder"
+                SourceKey = $latest.FullName
+                LastModifiedUtc = $latest.LastWriteTimeUtc
+                DisplayName = $latest.Name
+                FullPath = $latest.FullName
+            }
+        }
+
+        default { throw "Tipo sorgente non supportato." }
+    }
+}
+
+function Copy-FromResolvedSource {
+    param(
+        [hashtable]$Resolved,
+        [string]$DestinationPath
+    )
+
+    $tempPath = "$DestinationPath.download"
+
+    try {
+        switch ($Resolved.Type) {
+            "FTP" {
+                $request = New-FtpRequest -Url $script:txtSourcePath.Text.Trim() -Method ([System.Net.WebRequestMethods+Ftp]::DownloadFile) -Username $script:txtUsername.Text.Trim() -Password $script:txtPassword.Text
+                $response = $request.GetResponse()
+                $stream = $response.GetResponseStream()
+                $fileStream = [System.IO.File]::Create($tempPath)
+                $stream.CopyTo($fileStream)
+                $fileStream.Close()
+                $stream.Close()
+                $response.Close()
+            }
+            "File" {
+                Copy-Item -LiteralPath $Resolved.FullPath -Destination $tempPath -Force
+            }
+            "Folder" {
+                Copy-Item -LiteralPath $Resolved.FullPath -Destination $tempPath -Force
+            }
+            default {
+                throw "Tipo sorgente non gestito."
+            }
+        }
+
+        Move-Item -Path $tempPath -Destination $DestinationPath -Force
+    }
+    catch {
+        if (Test-Path -LiteralPath $tempPath) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
+function Invoke-Sync {
+    param([bool]$SilentNoUpdate = $false)
+
+    if (-not (Require-Fields)) { return }
+
+    $destinationFolder = $script:txtDestinationFolder.Text.Trim()
+    New-Item -ItemType Directory -Force -Path $destinationFolder | Out-Null
+    Save-Config
+
+    try {
+        Set-AirBadge -State "checking"
+        Set-Status -Text "Checking" -Color $theme.Accent3
+        Write-Log "Verifica aggiornamenti."
+
+        $resolved = Resolve-Source
+        $destinationFileName = $script:txtDestinationFileName.Text.Trim()
+
+        if ([string]::IsNullOrWhiteSpace($destinationFileName)) {
+            $destinationFileName = $resolved.DisplayName
+            if ([string]::IsNullOrWhiteSpace($destinationFileName)) { $destinationFileName = "synced.file" }
+        }
+
+        $destinationPath = Join-Path $destinationFolder $destinationFileName
+        $state = Get-State
+        $previousSourceKey = $null
+        $previousTimestamp = $null
+
+        if ($state) {
+            $previousSourceKey = [string]$state.sourceKey
+            if ($state.lastModifiedUtc) {
+                $previousTimestamp = [datetime]::Parse($state.lastModifiedUtc).ToUniversalTime()
+            }
+        }
+
+        $mustUpdate = $false
+
+        if (-not (Test-Path -LiteralPath $destinationPath)) {
+            $mustUpdate = $true
+            Write-Log "File destinazione assente. Copia richiesta."
+        } elseif (-not $previousTimestamp) {
+            $mustUpdate = $true
+            Write-Log "Nessuno stato precedente. Copia richiesta."
+        } elseif ($resolved.SourceKey -ne $previousSourceKey) {
+            $mustUpdate = $true
+            Write-Log "Sorgente cambiata."
+        } elseif ($resolved.LastModifiedUtc -gt $previousTimestamp) {
+            $mustUpdate = $true
+            Write-Log "Sorgente aggiornata."
+        }
+
+        if ($mustUpdate) {
+            Set-Status -Text "Sync" -Color $theme.Accent
+            Copy-FromResolvedSource -Resolved $resolved -DestinationPath $destinationPath
+            Save-State -SourceKey $resolved.SourceKey -LastModifiedUtc $resolved.LastModifiedUtc
+            Refresh-LastUpdateDisplay
+            Write-Log "File aggiornato: $destinationPath"
+            Show-TrayTip -Title "BB sync" -Text "File aggiornato correttamente."
+        } elseif (-not $SilentNoUpdate) {
+            Write-Log "Nessun aggiornamento rilevato."
+        }
+
+        if ($script:isMonitoring) {
+            Set-AirBadge -State "active"
+            Set-Status -Text "Monitor attivo" -Color $theme.Accent2
+        } else {
+            Set-AirBadge -State "ready"
+            Set-Status -Text "Ready" -Color $theme.Accent
+        }
+    }
+    catch {
+        Set-AirBadge -State "error"
+        Set-Status -Text "Errore" -Color $theme.Error
+        Write-Log "Errore: $($_.Exception.Message)"
+        Show-TrayTip -Title "BB sync" -Text "Errore durante il controllo."
+    }
+
+    Refresh-Overview
+}
+
+function Start-Monitoring {
+    if (-not (Require-Fields)) { return }
+
+    $minutes = [int]$script:numInterval.Value
+    $script:timer.Interval = $minutes * 60 * 1000
+    $script:timer.Start()
+    $script:isMonitoring = $true
+    $script:btnStart.Enabled = $false
+    $script:btnStop.Enabled = $true
+    Set-AirBadge -State "active"
+    Set-Status -Text "Monitor attivo" -Color $theme.Accent2
+    Write-Log "Monitoraggio avviato. Controllo ogni $minutes minuti."
+    Invoke-Sync -SilentNoUpdate:$true
+}
+
+function Stop-Monitoring {
+    $script:timer.Stop()
+    $script:isMonitoring = $false
+    $script:btnStart.Enabled = $true
+    $script:btnStop.Enabled = $false
+    Set-AirBadge -State "ready"
+    Set-Status -Text "Ready" -Color $theme.Accent
+    Write-Log "Monitoraggio fermato."
+}
+
+function Show-SplashScreen {
+    $splash = [System.Windows.Forms.Form]::new()
+    $splash.FormBorderStyle = "None"
+    $splash.StartPosition = "CenterScreen"
+    $splash.Size = [System.Drawing.Size]::new(560, 300)
+    $splash.BackColor = $theme.AppBg
+    $splash.TopMost = $true
+
+    $panel = [System.Windows.Forms.Panel]::new()
+    $panel.BackColor = $theme.Card
+    $panel.Location = [System.Drawing.Point]::new(18, 18)
+    $panel.Size = [System.Drawing.Size]::new(524, 264)
+    $splash.Controls.Add($panel)
+
+    $logo = [System.Windows.Forms.PictureBox]::new()
+    $logo.Size = [System.Drawing.Size]::new(88, 88)
+    $logo.Location = [System.Drawing.Point]::new(36, 34)
+    $logo.SizeMode = "Zoom"
+    if (Test-Path $script:logoPngPath) {
+        $logo.Image = [System.Drawing.Image]::FromFile($script:logoPngPath)
+    }
+    $panel.Controls.Add($logo)
+
+    $title = [System.Windows.Forms.Label]::new()
+    $title.Text = "BB sync"
+    $title.Font = $fontTitle
+    $title.ForeColor = $theme.Text
+    $title.Location = [System.Drawing.Point]::new(140, 36)
+    $title.Size = [System.Drawing.Size]::new(280, 40)
+    $panel.Controls.Add($title)
+
+    $sub = [System.Windows.Forms.Label]::new()
+    $sub.Text = "Preparazione interfaccia..."
+    $sub.Font = $fontSubtitle
+    $sub.ForeColor = $theme.Muted
+    $sub.Location = [System.Drawing.Point]::new(144, 84)
+    $sub.Size = [System.Drawing.Size]::new(220, 22)
+    $panel.Controls.Add($sub)
+
+    $barBg = [System.Windows.Forms.Panel]::new()
+    $barBg.BackColor = $theme.CardAlt
+    $barBg.Location = [System.Drawing.Point]::new(36, 208)
+    $barBg.Size = [System.Drawing.Size]::new(452, 16)
+    $panel.Controls.Add($barBg)
+
+    $barFill = [System.Windows.Forms.Panel]::new()
+    $barFill.BackColor = $theme.Accent3
+    $barFill.Location = [System.Drawing.Point]::new(0, 0)
+    $barFill.Size = [System.Drawing.Size]::new(10, 16)
+    $barBg.Controls.Add($barFill)
+
+    $splash.Show()
+    [System.Windows.Forms.Application]::DoEvents()
+
+    for ($i = 0; $i -le 36; $i++) {
+        $barFill.Width = [Math]::Min(452, 14 + ($i * 12))
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 25
+    }
+
+    $splash.Close()
+
+    if ($logo.Image) { $logo.Image.Dispose() }
+    $splash.Dispose()
+}
+
+function New-Card {
+    param([System.Drawing.Color]$Color)
+
+    $panel = [System.Windows.Forms.Panel]::new()
+    $panel.BackColor = $Color
+    $panel.Margin = [System.Windows.Forms.Padding]::new(0)
+    return $panel
+}
+
+function New-TextBox {
+    $tb = [System.Windows.Forms.TextBox]::new()
+    $tb.Font = $fontText
+    $tb.BackColor = $theme.InputBg
+    $tb.ForeColor = $theme.Text
+    $tb.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+    $tb.Dock = [System.Windows.Forms.DockStyle]::Fill
+    return $tb
+}
+
+function New-Button {
+    param(
+        [string]$Text,
+        [System.Drawing.Color]$BackColor,
+        [System.Drawing.Color]$ForeColor
+    )
+
+    $btn = [System.Windows.Forms.Button]::new()
+    $btn.Text = $Text
+    $btn.Width = 150
+    $btn.Height = 38
+    $btn.Font = $fontLabel
+    $btn.BackColor = $BackColor
+    $btn.ForeColor = $ForeColor
+    $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btn.FlatAppearance.BorderSize = 0
+    $btn.Margin = [System.Windows.Forms.Padding]::new(0,0,12,0)
+    return $btn
+}
+
+Show-SplashScreen
+
+$script:mainForm = [System.Windows.Forms.Form]::new()
+$script:mainForm.Text = "BB sync"
+$script:mainForm.StartPosition = "CenterScreen"
+$script:mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Maximized
+$script:mainForm.MinimumSize = [System.Drawing.Size]::new(1120, 760)
+$script:mainForm.BackColor = $theme.AppBg
+
+$root = [System.Windows.Forms.TableLayoutPanel]::new()
+$root.Dock = [System.Windows.Forms.DockStyle]::Fill
+$root.Padding = [System.Windows.Forms.Padding]::new(18)
+$root.BackColor = $theme.AppBg
+$root.RowCount = 3
+$root.ColumnCount = 1
+[void]$root.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 100))
+[void]$root.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+[void]$root.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 180))
+$script:mainForm.Controls.Add($root)
+
+$header = New-Card -Color $theme.Header
+$header.Dock = [System.Windows.Forms.DockStyle]::Fill
+$root.Controls.Add($header, 0, 0)
+
+$headerLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$headerLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+$headerLayout.Padding = [System.Windows.Forms.Padding]::new(20, 14, 20, 14)
+$headerLayout.ColumnCount = 3
+$headerLayout.RowCount = 1
+[void]$headerLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 90))
+[void]$headerLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+[void]$headerLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 330))
+$header.Controls.Add($headerLayout)
+
+$headerLogo = [System.Windows.Forms.PictureBox]::new()
+$headerLogo.Dock = [System.Windows.Forms.DockStyle]::Fill
+$headerLogo.SizeMode = "Zoom"
+if (Test-Path $script:logoPngPath) {
+    $headerLogo.Image = [System.Drawing.Image]::FromFile($script:logoPngPath)
+}
+$headerLayout.Controls.Add($headerLogo, 0, 0)
+
+$headerText = [System.Windows.Forms.TableLayoutPanel]::new()
+$headerText.Dock = [System.Windows.Forms.DockStyle]::Fill
+$headerText.RowCount = 2
+$headerText.ColumnCount = 1
+[void]$headerText.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 40))
+[void]$headerText.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$headerLayout.Controls.Add($headerText, 1, 0)
+
+$lblTitle = [System.Windows.Forms.Label]::new()
+$lblTitle.Text = "BB sync"
+$lblTitle.Font = $fontTitle
+$lblTitle.ForeColor = $theme.White
+$lblTitle.Dock = [System.Windows.Forms.DockStyle]::Fill
+$lblTitle.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$headerText.Controls.Add($lblTitle, 0, 0)
+
+$lblSub = [System.Windows.Forms.Label]::new()
+$lblSub.Text = "Sincronizzazione file da FTP, file locali e cartelle."
+$lblSub.Font = $fontSubtitle
+$lblSub.ForeColor = [System.Drawing.Color]::FromArgb(235,255,255,255)
+$lblSub.Dock = [System.Windows.Forms.DockStyle]::Fill
+$lblSub.TextAlign = [System.Drawing.ContentAlignment]::TopLeft
+$headerText.Controls.Add($lblSub, 0, 1)
+
+$headerStatus = [System.Windows.Forms.FlowLayoutPanel]::new()
+$headerStatus.Dock = [System.Windows.Forms.DockStyle]::Fill
+$headerStatus.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+$headerStatus.WrapContents = $false
+$headerStatus.Padding = [System.Windows.Forms.Padding]::new(0, 18, 0, 0)
+$headerLayout.Controls.Add($headerStatus, 2, 0)
+
+$script:lblAirBadge = [System.Windows.Forms.Label]::new()
+$script:lblAirBadge.Size = [System.Drawing.Size]::new(120, 36)
+$script:lblAirBadge.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$script:lblAirBadge.Font = $fontBadge
+$script:lblAirBadge.Margin = [System.Windows.Forms.Padding]::new(0,0,12,0)
+$headerStatus.Controls.Add($script:lblAirBadge)
+
+$script:lblStatus = [System.Windows.Forms.Label]::new()
+$script:lblStatus.Size = [System.Drawing.Size]::new(180, 36)
+$script:lblStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleCenter
+$script:lblStatus.Font = $fontLabel
+$headerStatus.Controls.Add($script:lblStatus)
+
+$body = [System.Windows.Forms.TableLayoutPanel]::new()
+$body.Dock = [System.Windows.Forms.DockStyle]::Fill
+$body.RowCount = 1
+$body.ColumnCount = 2
+[void]$body.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 60))
+[void]$body.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 40))
+$root.Controls.Add($body, 0, 1)
+
+$leftHost = [System.Windows.Forms.Panel]::new()
+$leftHost.Dock = [System.Windows.Forms.DockStyle]::Fill
+$leftHost.Padding = [System.Windows.Forms.Padding]::new(0,18,10,18)
+$body.Controls.Add($leftHost, 0, 0)
+
+$rightHost = [System.Windows.Forms.Panel]::new()
+$rightHost.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rightHost.Padding = [System.Windows.Forms.Padding]::new(10,18,0,18)
+$body.Controls.Add($rightHost, 1, 0)
+
+$configCard = New-Card -Color $theme.Card
+$configCard.Dock = [System.Windows.Forms.DockStyle]::Fill
+$configCard.Padding = [System.Windows.Forms.Padding]::new(22)
+$leftHost.Controls.Add($configCard)
+
+$infoCard = New-Card -Color $theme.CardAlt
+$infoCard.Dock = [System.Windows.Forms.DockStyle]::Fill
+$infoCard.Padding = [System.Windows.Forms.Padding]::new(22)
+$rightHost.Controls.Add($infoCard)
+
+$cfg = [System.Windows.Forms.TableLayoutPanel]::new()
+$cfg.Dock = [System.Windows.Forms.DockStyle]::Fill
+$cfg.RowCount = 10
+$cfg.ColumnCount = 1
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 34))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 42))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 42))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 22))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 42))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 42))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 42))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 42))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 30))
+[void]$cfg.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$configCard.Controls.Add($cfg)
+
+$cfgTitle = [System.Windows.Forms.Label]::new()
+$cfgTitle.Text = "Configurazione"
+$cfgTitle.Font = [System.Drawing.Font]::new("Segoe UI Semibold", 15, [System.Drawing.FontStyle]::Bold)
+$cfgTitle.ForeColor = $theme.Text
+$cfgTitle.Dock = [System.Windows.Forms.DockStyle]::Fill
+$cfg.Controls.Add($cfgTitle, 0, 0)
+
+$rowType = [System.Windows.Forms.TableLayoutPanel]::new()
+$rowType.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowType.ColumnCount = 3
+[void]$rowType.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 150))
+[void]$rowType.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 260))
+[void]$rowType.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$cfg.Controls.Add($rowType, 0, 1)
+
+$lblType = [System.Windows.Forms.Label]::new()
+$lblType.Text = "Tipo sorgente"
+$lblType.Font = $fontLabel
+$lblType.ForeColor = $theme.Muted
+$lblType.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowType.Controls.Add($lblType, 0, 0)
+
+$script:cmbSourceType = [System.Windows.Forms.ComboBox]::new()
+$script:cmbSourceType.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:cmbSourceType.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$script:cmbSourceType.Font = $fontText
+[void]$script:cmbSourceType.Items.Add("FTP")
+[void]$script:cmbSourceType.Items.Add("File locale / rete")
+[void]$script:cmbSourceType.Items.Add("Cartella")
+$script:cmbSourceType.SelectedIndex = 0
+$rowType.Controls.Add($script:cmbSourceType, 1, 0)
+
+$rowSource = [System.Windows.Forms.TableLayoutPanel]::new()
+$rowSource.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowSource.ColumnCount = 3
+[void]$rowSource.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 150))
+[void]$rowSource.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+[void]$rowSource.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 92))
+$cfg.Controls.Add($rowSource, 0, 2)
+
+$script:lblSource = [System.Windows.Forms.Label]::new()
+$script:lblSource.Text = "URL sorgente"
+$script:lblSource.Font = $fontLabel
+$script:lblSource.ForeColor = $theme.Muted
+$script:lblSource.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowSource.Controls.Add($script:lblSource, 0, 0)
+
+$script:txtSourcePath = New-TextBox
+$rowSource.Controls.Add($script:txtSourcePath, 1, 0)
+
+$script:btnBrowseSource = New-Button -Text "Sfoglia" -BackColor $theme.Accent -ForeColor $theme.White
+$script:btnBrowseSource.Width = 88
+$rowSource.Controls.Add($script:btnBrowseSource, 2, 0)
+
+$script:lblSourceHint = [System.Windows.Forms.Label]::new()
+$script:lblSourceHint.Font = $fontSmall
+$script:lblSourceHint.ForeColor = $theme.Muted
+$script:lblSourceHint.Dock = [System.Windows.Forms.DockStyle]::Fill
+$cfg.Controls.Add($script:lblSourceHint, 0, 3)
+
+$script:rowAuth = [System.Windows.Forms.TableLayoutPanel]::new()
+$script:rowAuth.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:rowAuth.ColumnCount = 4
+[void]$script:rowAuth.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 150))
+[void]$script:rowAuth.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 50))
+[void]$script:rowAuth.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 120))
+[void]$script:rowAuth.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 50))
+$cfg.Controls.Add($script:rowAuth, 0, 4)
+
+$lblUser = [System.Windows.Forms.Label]::new()
+$lblUser.Text = "Username FTP"
+$lblUser.Font = $fontLabel
+$lblUser.ForeColor = $theme.Muted
+$lblUser.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:rowAuth.Controls.Add($lblUser, 0, 0)
+
+$script:txtUsername = New-TextBox
+$script:rowAuth.Controls.Add($script:txtUsername, 1, 0)
+
+$lblPass = [System.Windows.Forms.Label]::new()
+$lblPass.Text = "Password FTP"
+$lblPass.Font = $fontLabel
+$lblPass.ForeColor = $theme.Muted
+$lblPass.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:rowAuth.Controls.Add($lblPass, 2, 0)
+
+$script:txtPassword = New-TextBox
+$script:txtPassword.UseSystemPasswordChar = $true
+$script:rowAuth.Controls.Add($script:txtPassword, 3, 0)
+
+$script:rowFolder = [System.Windows.Forms.TableLayoutPanel]::new()
+$script:rowFolder.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:rowFolder.ColumnCount = 4
+[void]$script:rowFolder.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 150))
+[void]$script:rowFolder.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 180))
+[void]$script:rowFolder.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 110))
+[void]$script:rowFolder.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$cfg.Controls.Add($script:rowFolder, 0, 5)
+
+$lblPattern = [System.Windows.Forms.Label]::new()
+$lblPattern.Text = "Filtro cartella"
+$lblPattern.Font = $fontLabel
+$lblPattern.ForeColor = $theme.Muted
+$lblPattern.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:rowFolder.Controls.Add($lblPattern, 0, 0)
+
+$script:txtFolderPattern = New-TextBox
+$script:txtFolderPattern.Text = "*.xml"
+$script:rowFolder.Controls.Add($script:txtFolderPattern, 1, 0)
+
+$lblPatternExample = [System.Windows.Forms.Label]::new()
+$lblPatternExample.Text = "Esempi"
+$lblPatternExample.Font = $fontLabel
+$lblPatternExample.ForeColor = $theme.Muted
+$lblPatternExample.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:rowFolder.Controls.Add($lblPatternExample, 2, 0)
+
+$lblPatternHint = [System.Windows.Forms.Label]::new()
+$lblPatternHint.Text = "*.xml   *.csv   *.*"
+$lblPatternHint.Font = $fontSmall
+$lblPatternHint.ForeColor = $theme.Muted
+$lblPatternHint.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:rowFolder.Controls.Add($lblPatternHint, 3, 0)
+
+$rowDest = [System.Windows.Forms.TableLayoutPanel]::new()
+$rowDest.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowDest.ColumnCount = 3
+[void]$rowDest.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 150))
+[void]$rowDest.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+[void]$rowDest.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 92))
+$cfg.Controls.Add($rowDest, 0, 6)
+
+$lblDest = [System.Windows.Forms.Label]::new()
+$lblDest.Text = "Cartella destinazione"
+$lblDest.Font = $fontLabel
+$lblDest.ForeColor = $theme.Muted
+$lblDest.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowDest.Controls.Add($lblDest, 0, 0)
+
+$script:txtDestinationFolder = New-TextBox
+$rowDest.Controls.Add($script:txtDestinationFolder, 1, 0)
+
+$script:btnBrowseDest = New-Button -Text "Sfoglia" -BackColor $theme.Accent -ForeColor $theme.White
+$script:btnBrowseDest.Width = 88
+$rowDest.Controls.Add($script:btnBrowseDest, 2, 0)
+
+$rowName = [System.Windows.Forms.TableLayoutPanel]::new()
+$rowName.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowName.ColumnCount = 6
+[void]$rowName.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 150))
+[void]$rowName.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 200))
+[void]$rowName.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 120))
+[void]$rowName.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 90))
+[void]$rowName.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 40))
+[void]$rowName.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$cfg.Controls.Add($rowName, 0, 7)
+
+$lblFileName = [System.Windows.Forms.Label]::new()
+$lblFileName.Text = "Nome file destinazione"
+$lblFileName.Font = $fontLabel
+$lblFileName.ForeColor = $theme.Muted
+$lblFileName.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowName.Controls.Add($lblFileName, 0, 0)
+
+$script:txtDestinationFileName = New-TextBox
+$rowName.Controls.Add($script:txtDestinationFileName, 1, 0)
+
+$lblInterval = [System.Windows.Forms.Label]::new()
+$lblInterval.Text = "Controllo ogni"
+$lblInterval.Font = $fontLabel
+$lblInterval.ForeColor = $theme.Muted
+$lblInterval.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowName.Controls.Add($lblInterval, 2, 0)
+
+$script:numInterval = [System.Windows.Forms.NumericUpDown]::new()
+$script:numInterval.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:numInterval.Minimum = 1
+$script:numInterval.Maximum = 1440
+$script:numInterval.Value = 5
+$script:numInterval.Font = $fontText
+$rowName.Controls.Add($script:numInterval, 3, 0)
+
+$lblMin = [System.Windows.Forms.Label]::new()
+$lblMin.Text = "min"
+$lblMin.Font = $fontLabel
+$lblMin.ForeColor = $theme.Muted
+$lblMin.Dock = [System.Windows.Forms.DockStyle]::Fill
+$rowName.Controls.Add($lblMin, 4, 0)
+
+$rowOptions = [System.Windows.Forms.Panel]::new()
+$rowOptions.Dock = [System.Windows.Forms.DockStyle]::Fill
+$cfg.Controls.Add($rowOptions, 0, 8)
+
+$script:chkTray = [System.Windows.Forms.CheckBox]::new()
+$script:chkTray.Text = "Minimizza nel tray"
+$script:chkTray.AutoSize = $true
+$script:chkTray.Font = $fontSmall
+$script:chkTray.ForeColor = $theme.Muted
+$script:chkTray.Location = [System.Drawing.Point]::new(0, 4)
+$script:chkTray.Checked = $true
+$rowOptions.Controls.Add($script:chkTray)
+
+$rowButtons = [System.Windows.Forms.FlowLayoutPanel]::new()
+$rowButtons.Dock = [System.Windows.Forms.DockStyle]::Top
+$rowButtons.Height = 44
+$rowButtons.WrapContents = $false
+$cfg.Controls.Add($rowButtons, 0, 9)
+
+$script:btnSave = New-Button -Text "Salva config" -BackColor $theme.Border -ForeColor $theme.Text
+$script:btnCheck = New-Button -Text "Controlla ora" -BackColor $theme.Accent3 -ForeColor $theme.White
+$script:btnStart = New-Button -Text "Avvia monitoraggio" -BackColor $theme.Accent2 -ForeColor $theme.White
+$script:btnStart.Width = 190
+$script:btnStop = New-Button -Text "Ferma" -BackColor $theme.Ready -ForeColor $theme.White
+$script:btnStop.Width = 110
+$script:btnStop.Enabled = $false
+
+[void]$rowButtons.Controls.Add($script:btnSave)
+[void]$rowButtons.Controls.Add($script:btnCheck)
+[void]$rowButtons.Controls.Add($script:btnStart)
+[void]$rowButtons.Controls.Add($script:btnStop)
+
+$info = [System.Windows.Forms.TableLayoutPanel]::new()
+$info.Dock = [System.Windows.Forms.DockStyle]::Fill
+$info.RowCount = 5
+$info.ColumnCount = 1
+[void]$info.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 34))
+[void]$info.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 22))
+[void]$info.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 110))
+[void]$info.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 110))
+[void]$info.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$infoCard.Controls.Add($info)
+
+$infoTitle = [System.Windows.Forms.Label]::new()
+$infoTitle.Text = "Panoramica"
+$infoTitle.Font = [System.Drawing.Font]::new("Segoe UI Semibold", 15, [System.Drawing.FontStyle]::Bold)
+$infoTitle.ForeColor = $theme.Text
+$infoTitle.Dock = [System.Windows.Forms.DockStyle]::Fill
+$info.Controls.Add($infoTitle, 0, 0)
+
+$infoHint = [System.Windows.Forms.Label]::new()
+$infoHint.Text = "Sessione corrente. Stato, sorgente e destinazione."
+$infoHint.Font = $fontSmall
+$infoHint.ForeColor = $theme.Muted
+$infoHint.Dock = [System.Windows.Forms.DockStyle]::Fill
+$info.Controls.Add($infoHint, 0, 1)
+
+$metricTop = New-Card -Color $theme.Card
+$metricTop.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricTop.Padding = [System.Windows.Forms.Padding]::new(16, 14, 16, 14)
+$metricTop.Margin = [System.Windows.Forms.Padding]::new(0,10,0,0)
+$info.Controls.Add($metricTop, 0, 2)
+
+$metricTopLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$metricTopLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricTopLayout.ColumnCount = 2
+$metricTopLayout.RowCount = 2
+[void]$metricTopLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 50))
+[void]$metricTopLayout.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 50))
+[void]$metricTopLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 22))
+[void]$metricTopLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$metricTop.Controls.Add($metricTopLayout)
+
+$lblMode = [System.Windows.Forms.Label]::new()
+$lblMode.Text = "Modalita"
+$lblMode.Font = $fontSmall
+$lblMode.ForeColor = $theme.Muted
+$lblMode.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricTopLayout.Controls.Add($lblMode, 0, 0)
+
+$lblInterval2 = [System.Windows.Forms.Label]::new()
+$lblInterval2.Text = "Intervallo"
+$lblInterval2.Font = $fontSmall
+$lblInterval2.ForeColor = $theme.Muted
+$lblInterval2.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricTopLayout.Controls.Add($lblInterval2, 1, 0)
+
+$script:valMode = [System.Windows.Forms.Label]::new()
+$script:valMode.Font = $fontMetric
+$script:valMode.ForeColor = $theme.Text
+$script:valMode.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricTopLayout.Controls.Add($script:valMode, 0, 1)
+
+$script:valInterval = [System.Windows.Forms.Label]::new()
+$script:valInterval.Font = $fontMetric
+$script:valInterval.ForeColor = $theme.Accent3
+$script:valInterval.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricTopLayout.Controls.Add($script:valInterval, 1, 1)
+
+$metricSource = New-Card -Color $theme.Card
+$metricSource.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricSource.Padding = [System.Windows.Forms.Padding]::new(16, 14, 16, 14)
+$metricSource.Margin = [System.Windows.Forms.Padding]::new(0,10,0,0)
+$info.Controls.Add($metricSource, 0, 3)
+
+$metricSourceLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$metricSourceLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricSourceLayout.RowCount = 2
+[void]$metricSourceLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 22))
+[void]$metricSourceLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$metricSource.Controls.Add($metricSourceLayout)
+
+$lblSourceTitle = [System.Windows.Forms.Label]::new()
+$lblSourceTitle.Text = "Sorgente"
+$lblSourceTitle.Font = $fontSmall
+$lblSourceTitle.ForeColor = $theme.Muted
+$lblSourceTitle.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricSourceLayout.Controls.Add($lblSourceTitle, 0, 0)
+
+$script:valSource = [System.Windows.Forms.Label]::new()
+$script:valSource.Font = $fontLabel
+$script:valSource.ForeColor = $theme.Text
+$script:valSource.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:valSource.AutoEllipsis = $true
+$metricSourceLayout.Controls.Add($script:valSource, 0, 1)
+
+$metricDest = New-Card -Color $theme.Card
+$metricDest.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricDest.Padding = [System.Windows.Forms.Padding]::new(16, 14, 16, 14)
+$metricDest.Margin = [System.Windows.Forms.Padding]::new(0,10,0,0)
+$info.Controls.Add($metricDest, 0, 4)
+
+$metricDestLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$metricDestLayout.Dock = [System.Windows.Forms.DockStyle]::Top
+$metricDestLayout.Height = 70
+$metricDestLayout.RowCount = 2
+[void]$metricDestLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 22))
+[void]$metricDestLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 42))
+$metricDest.Controls.Add($metricDestLayout)
+
+$lblDestTitle = [System.Windows.Forms.Label]::new()
+$lblDestTitle.Text = "Destinazione"
+$lblDestTitle.Font = $fontSmall
+$lblDestTitle.ForeColor = $theme.Muted
+$lblDestTitle.Dock = [System.Windows.Forms.DockStyle]::Fill
+$metricDestLayout.Controls.Add($lblDestTitle, 0, 0)
+
+$script:valDestination = [System.Windows.Forms.Label]::new()
+$script:valDestination.Font = $fontLabel
+$script:valDestination.ForeColor = $theme.Text
+$script:valDestination.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:valDestination.AutoEllipsis = $true
+$metricDestLayout.Controls.Add($script:valDestination, 0, 1)
+
+$footer = [System.Windows.Forms.TableLayoutPanel]::new()
+$footer.Dock = [System.Windows.Forms.DockStyle]::Fill
+$footer.ColumnCount = 2
+[void]$footer.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+[void]$footer.ColumnStyles.Add([System.Windows.Forms.ColumnStyle]::new([System.Windows.Forms.SizeType]::Absolute, 320))
+$root.Controls.Add($footer, 0, 2)
+
+$logCard = New-Card -Color $theme.Card
+$logCard.Dock = [System.Windows.Forms.DockStyle]::Fill
+$logCard.Padding = [System.Windows.Forms.Padding]::new(18)
+$logCard.Margin = [System.Windows.Forms.Padding]::new(0)
+$footer.Controls.Add($logCard, 0, 0)
+
+$lastCard = New-Card -Color $theme.CardAlt
+$lastCard.Dock = [System.Windows.Forms.DockStyle]::Fill
+$lastCard.Padding = [System.Windows.Forms.Padding]::new(18)
+$lastCard.Margin = [System.Windows.Forms.Padding]::new(18,0,0,0)
+$footer.Controls.Add($lastCard, 1, 0)
+
+$logLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$logLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+$logLayout.RowCount = 2
+[void]$logLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 32))
+[void]$logLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$logCard.Controls.Add($logLayout)
+
+$logHeader = [System.Windows.Forms.Panel]::new()
+$logHeader.Dock = [System.Windows.Forms.DockStyle]::Fill
+$logLayout.Controls.Add($logHeader, 0, 0)
+
+$logTitle = [System.Windows.Forms.Label]::new()
+$logTitle.Text = "Log attivita"
+$logTitle.Font = [System.Drawing.Font]::new("Segoe UI Semibold", 14, [System.Drawing.FontStyle]::Bold)
+$logTitle.ForeColor = $theme.Text
+$logTitle.Dock = [System.Windows.Forms.DockStyle]::Left
+$logTitle.Width = 180
+$logHeader.Controls.Add($logTitle)
+
+$logActions = [System.Windows.Forms.FlowLayoutPanel]::new()
+$logActions.Dock = [System.Windows.Forms.DockStyle]::Right
+$logActions.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+$logActions.WrapContents = $false
+$logActions.Width = 240
+$logHeader.Controls.Add($logActions)
+
+$script:btnSaveLog = New-Button -Text "Salva log" -BackColor $theme.Accent3 -ForeColor $theme.White
+$script:btnSaveLog.Width = 105
+$script:btnSaveLog.Height = 32
+[void]$logActions.Controls.Add($script:btnSaveLog)
+
+$script:btnResetLog = New-Button -Text "Reset log" -BackColor $theme.Border -ForeColor $theme.Text
+$script:btnResetLog.Width = 105
+$script:btnResetLog.Height = 32
+[void]$logActions.Controls.Add($script:btnResetLog)
+
+$script:txtLog = [System.Windows.Forms.TextBox]::new()
+$script:txtLog.Dock = [System.Windows.Forms.DockStyle]::Fill
+$script:txtLog.Multiline = $true
+$script:txtLog.ScrollBars = "Vertical"
+$script:txtLog.ReadOnly = $true
+$script:txtLog.Font = $fontMono
+$script:txtLog.BackColor = $theme.InputBg
+$script:txtLog.ForeColor = $theme.Text
+$logLayout.Controls.Add($script:txtLog, 0, 1)
+
+$lastLayout = [System.Windows.Forms.TableLayoutPanel]::new()
+$lastLayout.Dock = [System.Windows.Forms.DockStyle]::Fill
+$lastLayout.RowCount = 3
+[void]$lastLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 24))
+[void]$lastLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Absolute, 34))
+[void]$lastLayout.RowStyles.Add([System.Windows.Forms.RowStyle]::new([System.Windows.Forms.SizeType]::Percent, 100))
+$lastCard.Controls.Add($lastLayout)
+
+$lastTitle = [System.Windows.Forms.Label]::new()
+$lastTitle.Text = "Ultimo aggiornamento"
+$lastTitle.Font = $fontSmall
+$lastTitle.ForeColor = $theme.Muted
+$lastTitle.Dock = [System.Windows.Forms.DockStyle]::Fill
+$lastLayout.Controls.Add($lastTitle, 0, 0)
+
+$script:lblLastUpdate = [System.Windows.Forms.Label]::new()
+$script:lblLastUpdate.Text = "Mai"
+$script:lblLastUpdate.Font = [System.Drawing.Font]::new("Segoe UI Semibold", 14, [System.Drawing.FontStyle]::Bold)
+$script:lblLastUpdate.ForeColor = $theme.Accent2
+$script:lblLastUpdate.Dock = [System.Windows.Forms.DockStyle]::Fill
+$lastLayout.Controls.Add($script:lblLastUpdate, 0, 1)
+
+$lastHint = [System.Windows.Forms.Label]::new()
+$lastHint.Text = "Si aggiorna solo quando avviene davvero una copia o un download."
+$lastHint.Font = $fontSmall
+$lastHint.ForeColor = $theme.Text
+$lastHint.AutoSize = $true
+$lastHint.MaximumSize = [System.Drawing.Size]::new(260, 0)
+$lastHint.Location = [System.Drawing.Point]::new(0, 0)
+$lastLayout.Controls.Add($lastHint, 0, 2)
+
+$script:cmbSourceType.Add_SelectedIndexChanged({ Update-SourceUi })
+$script:txtSourcePath.Add_TextChanged({ Refresh-Overview })
+$script:txtDestinationFolder.Add_TextChanged({ Refresh-Overview })
+$script:numInterval.Add_ValueChanged({ Refresh-Overview })
+
+$script:btnBrowseSource.Add_Click({
+    switch ([string]$script:cmbSourceType.SelectedItem) {
+        "FTP" {
+            [System.Windows.Forms.MessageBox]::Show("Inserisci manualmente l'URL FTP completo del file.", "BB sync")
+        }
+        "File locale / rete" {
+            $dialog = [System.Windows.Forms.OpenFileDialog]::new()
+            $dialog.Filter = "Tutti i file (*.*)|*.*"
+            if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $script:txtSourcePath.Text = $dialog.FileName
+                if ([string]::IsNullOrWhiteSpace($script:txtDestinationFileName.Text)) {
+                    $script:txtDestinationFileName.Text = [System.IO.Path]::GetFileName($dialog.FileName)
+                }
+            }
+        }
+        "Cartella" {
+            $dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
+            if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+                $script:txtSourcePath.Text = $dialog.SelectedPath
+            }
+        }
+    }
+})
+
+$script:btnBrowseDest.Add_Click({
+    $dialog = [System.Windows.Forms.FolderBrowserDialog]::new()
+    if (-not [string]::IsNullOrWhiteSpace($script:txtDestinationFolder.Text) -and (Test-Path $script:txtDestinationFolder.Text)) {
+        $dialog.SelectedPath = $script:txtDestinationFolder.Text
+    }
+    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        $script:txtDestinationFolder.Text = $dialog.SelectedPath
+    }
+})
+
+$script:btnSave.Add_Click({
+    Save-Config
+    Set-Status -Text "Saved" -Color $theme.Accent
+    if ($script:isMonitoring) { Set-AirBadge -State "active" } else { Set-AirBadge -State "ready" }
+    Write-Log "Configurazione salvata."
+})
+
+$script:btnCheck.Add_Click({ Invoke-Sync -SilentNoUpdate:$false })
+$script:btnStart.Add_Click({ Start-Monitoring })
+$script:btnStop.Add_Click({ Stop-Monitoring })
+$script:btnResetLog.Add_Click({ Reset-ActivityLog })
+$script:btnSaveLog.Add_Click({ Save-ActivityLog })
+$script:timer.Add_Tick({ Invoke-Sync -SilentNoUpdate:$true })
+
+$script:mainForm.Add_Shown({
+    Ensure-TrayIcon
+    Show-TrayTip -Title "BB sync" -Text "BB sync e attiva nel tray."
+    Set-AirBadge -State "ready"
+    Set-Status -Text "Ready" -Color $theme.Accent
+})
+
+$script:mainForm.Add_Resize({
+    if ($script:chkTray.Checked -and $script:mainForm.WindowState -eq [System.Windows.Forms.FormWindowState]::Minimized) {
+        Ensure-TrayIcon
+        $script:notifyIcon.Visible = $true
+        $script:mainForm.ShowInTaskbar = $false
+        $script:mainForm.Hide()
+        Show-TrayTip -Title "BB sync" -Text "App minimizzata nel tray."
+    }
+})
+
+$script:mainForm.Add_FormClosing({
+    param($sender, $e)
+
+    if (-not $script:isRealExit -and $script:chkTray.Checked) {
+        $e.Cancel = $true
+        Ensure-TrayIcon
+        $script:notifyIcon.Visible = $true
+        $script:mainForm.WindowState = [System.Windows.Forms.FormWindowState]::Minimized
+        $script:mainForm.ShowInTaskbar = $false
+        $script:mainForm.Hide()
+        return
+    }
+
+    Save-Config
+    $script:timer.Stop()
+
+    if ($headerLogo.Image) { $headerLogo.Image.Dispose() }
+
+    if ($script:notifyIcon) {
+        $script:notifyIcon.Visible = $false
+        $script:notifyIcon.Dispose()
+    if ($script:trayIconResource) {
+        try { $script:trayIconResource.Dispose() } catch {}
+    }
+    }
+    if ($script:trayIconResource -and $script:trayIconResource -isnot [System.Drawing.Icon].Assembly.GetType("System.Drawing.SystemIcons")) {
+        try { $script:trayIconResource.Dispose() } catch {}
+    }
+})
+
+$script:txtDestinationFolder.Text = Join-Path $script:appBase "download"
+Load-Config
+Update-SourceUi
+Refresh-Overview
+Refresh-LastUpdateDisplay
+Write-Log "BB sync pronto."
+
+[System.Windows.Forms.Application]::Run($script:mainForm)
+
+
+
+
+
+
